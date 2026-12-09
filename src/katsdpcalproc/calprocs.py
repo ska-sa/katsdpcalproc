@@ -605,13 +605,13 @@ def k_fit_secant(data, weights, corrprod_lookup, chans, refant=0,
     Parameters
     ----------
     data : array of complex, shape (num_chans, num_pols, num_baselines)
-            Visibility data (may contain NaNs indicating completely flagged data)
-    weights : array of real, shape (num_sol, num_chans, baseline)
-        Weight data, must be zero for flagged data and NaNed data
-    corrprod_lookup : array of int, shape (num_baselines/num_ant, 2)
-        Pairs of antenna indices associated with each baseline
+        Visibility data (may contain NaNs indicating completely flagged data).
+    weights : array of real, shape matching ``data``
+        Weight data, where non-positive values are treated as flagged.
+    corrprod_lookup : array of int, shape (num_baselines, 2)
+        Antenna index pairs associated with each baseline.
     chans : sequence of float, length num_chans
-        Channel frequencies in Hz
+        Channel frequencies in Hz.
     refant : int, optional
         Reference antenna index.
     cross : bool, optional
@@ -641,50 +641,43 @@ def k_fit_secant(data, weights, corrprod_lookup, chans, refant=0,
         chans = chans[::chan_sample]
 
     chan_spacing = chans[1] - chans[0]
+    n_chans = len(chans)
+    n_fft = fft_factor * n_chans
     num_pol = data.shape[-2] if data.ndim > 2 else 1
-    num_ants = ants_from_bllist(corrprod_lookup)
-    n_bls = len(corrprod_lookup)
-    to_baseline = np.zeros((n_bls, num_ants), dtype=np.float64)
-    for n, (ant1, ant2) in enumerate(corrprod_lookup):
-        to_baseline[n, ant1] = -1.0
-        to_baseline[n, ant2] = +1.0
-    non_ref_cols = [i for i in range(num_ants) if i != refant]
-    to_baseline_nonref = to_baseline[:, non_ref_cols]
+    num_ants = int(np.max(corrprod_lookup)) + 1 if cross else None
 
     kdelay = []
     for p in range(num_pol):
-        pol_data = data[:, p, :] if data.ndim > 2 else data          # (n_chans, n_bls)
+        pol_data = data[:, p, :] if data.ndim > 2 else data
         pol_weights = weights[:, p, :] if weights.ndim > 2 else weights
+        valid = np.isfinite(pol_data) & np.isfinite(pol_weights) & (pol_weights > 0)
+        pol_weights = np.where(valid, pol_weights, 0.0)
+        good_pol_data = np.where(valid, pol_data, 0)
 
-        good_pol_data = np.nan_to_num(pol_data)
-        good_pol_data *= (pol_weights > 0)
-
-        # delay via fft_secant (rad/channel -> seconds) ---
-        # fft_secant expects (n_bls, n_chans)
-        baseline_data = good_pol_data.T.astype(np.complex128)
-        n_fft = fft_factor * baseline_data.shape[-1]
-        coarse_bl = fft_secant(
-            baseline_data, NFFT=n_fft, epsilon=epsilon, max_iters=max_iters,
-            discard_unconverged=discard_unconverged)
-        delay_per_bl = -coarse_bl / (2.0 * np.pi * chan_spacing)
         if cross:
-            valid = np.isfinite(delay_per_bl)
-            ant_k = np.full(num_ants, np.nan, dtype=np.float64)
-            if np.count_nonzero(valid) >= len(non_ref_cols):
-                ant_k[refant] = 0.0
-                ant_k_nonref, _, _, _ = np.linalg.lstsq(
-                    to_baseline_nonref[valid], delay_per_bl[valid], rcond=None)
-                ant_k[non_ref_cols] = ant_k_nonref
-            else:
-                ant_k[refant] = 0.0
-                for ai in range(num_ants):
-                    mask = (corrprod_lookup == (ai, refant)).all(axis=1)
-                    if mask.any() and np.isfinite(delay_per_bl[mask]).any():
-                        ant_k[ai] = delay_per_bl[mask][0]
-                    mask = (corrprod_lookup == (refant, ai)).all(axis=1)
-                    if mask.any() and np.isfinite(delay_per_bl[mask]).any():
-                        ant_k[ai] = -delay_per_bl[mask][0]
-            kdelay.append(ant_k)
+            valid_channels = np.any(valid, axis=-1)
+            bpass = np.full((n_chans, num_ants), np.nan, dtype=good_pol_data.dtype)
+            if np.any(valid_channels):
+                bpass[valid_channels] = stefcal(
+                    good_pol_data[valid_channels], num_ants, corrprod_lookup,
+                    pol_weights[valid_channels], num_iters=300, ref_ant=refant, conv_thresh=0.0)
+                bpass_weights = (np.isfinite(bpass) & (np.abs(bpass) > 0)).astype(np.float32)
+        else:
+            bpass = good_pol_data
+            bpass_weights = pol_weights
+
+        bandpass_weights = (bpass_weights.T > 0) & np.isfinite(bpass.T)
+        bandpass_data = np.where(bandpass_weights, bpass.T, 0).astype(np.complex128)
+
+        phase_slopes = fft_secant(
+            bandpass_data, NFFT=n_fft, epsilon=epsilon, max_iters=max_iters,
+            discard_unconverged=discard_unconverged)
+        delay_per_ant = phase_slopes / (2.0 * np.pi * chan_spacing)
+        if not cross:
+            delay_per_ant = -delay_per_ant
+        invalid = ~np.any(bandpass_weights, axis=-1)
+        delay_per_ant[invalid] = np.nan
+        kdelay.append(delay_per_ant)
 
     return np.stack(kdelay, axis=0)
 
