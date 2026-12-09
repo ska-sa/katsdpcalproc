@@ -15,6 +15,7 @@ import numba
 import katpoint
 
 from katdal.applycal import complex_interp
+from katsdpcalproc.delay import fft_secant
 
 logger = logging.getLogger(__name__)
 
@@ -594,6 +595,91 @@ def k_fit(data, weights, corrprod_lookup, chans, refant=0, cross=True, chan_samp
         kdelay.append(coarse_k + delta_k)
 
     return np.atleast_2d(kdelay)
+
+
+def k_fit_secant(data, weights, corrprod_lookup, chans, refant=0,
+                 cross=True, chan_sample=1, fft_factor=2,
+                 epsilon=1e-10, max_iters=100, discard_unconverged=True):
+    """Fit delays using Secant method.
+
+    Parameters
+    ----------
+    data : array of complex, shape (num_chans, num_pols, num_baselines)
+        Visibility data (may contain NaNs indicating completely flagged data).
+    weights : array of real, shape matching ``data``
+        Weight data, where non-positive values are treated as flagged.
+    corrprod_lookup : array of int, shape (num_baselines, 2)
+        Antenna index pairs associated with each baseline.
+    chans : sequence of float, length num_chans
+        Channel frequencies in Hz.
+    refant : int, optional
+        Reference antenna index.
+    cross : bool, optional
+        Assume cross-correlations and solve delays per antenna.
+    chan_sample : int, optional
+        Subsample channels by this amount before solving.
+    fft_factor : int, optional
+        Multiplier for FFT length used by coarse delay estimation.
+    epsilon : float, optional
+        Secant step-size convergence tolerance.
+    max_iters : int, optional
+        Maximum secant iterations per baseline.
+    discard_unconverged : bool, optional
+        If True, mark unconverged secant solutions as NaN.
+
+    Returns
+    -------
+    kdelay : array of float, shape (num_pols, num_ants)
+        Delay solutions per antenna in seconds.
+    """
+
+    chans = np.asarray(chans, dtype=np.float64)
+    corrprod_lookup = np.asarray(corrprod_lookup)
+    if chan_sample != 1:
+        data = data[::chan_sample, ...]
+        weights = weights[::chan_sample, ...]
+        chans = chans[::chan_sample]
+
+    chan_spacing = chans[1] - chans[0]
+    n_chans = len(chans)
+    n_fft = fft_factor * n_chans
+    num_pol = data.shape[-2] if data.ndim > 2 else 1
+    num_ants = int(np.max(corrprod_lookup)) + 1 if cross else None
+
+    kdelay = []
+    for p in range(num_pol):
+        pol_data = data[:, p, :] if data.ndim > 2 else data
+        pol_weights = weights[:, p, :] if weights.ndim > 2 else weights
+        valid = np.isfinite(pol_data) & np.isfinite(pol_weights) & (pol_weights > 0)
+        pol_weights = np.where(valid, pol_weights, 0.0)
+        good_pol_data = np.where(valid, pol_data, 0)
+
+        if cross:
+            valid_channels = np.any(valid, axis=-1)
+            bpass = np.full((n_chans, num_ants), np.nan, dtype=good_pol_data.dtype)
+            if np.any(valid_channels):
+                bpass[valid_channels] = stefcal(
+                    good_pol_data[valid_channels], num_ants, corrprod_lookup,
+                    pol_weights[valid_channels], num_iters=300, ref_ant=refant, conv_thresh=0.0)
+                bpass_weights = (np.isfinite(bpass) & (np.abs(bpass) > 0)).astype(np.float32)
+        else:
+            bpass = good_pol_data
+            bpass_weights = pol_weights
+
+        bandpass_weights = (bpass_weights.T > 0) & np.isfinite(bpass.T)
+        bandpass_data = np.where(bandpass_weights, bpass.T, 0).astype(np.complex128)
+
+        phase_slopes = fft_secant(
+            bandpass_data, NFFT=n_fft, epsilon=epsilon, max_iters=max_iters,
+            discard_unconverged=discard_unconverged)
+        delay_per_ant = phase_slopes / (2.0 * np.pi * chan_spacing)
+        if not cross:
+            delay_per_ant = -delay_per_ant
+        invalid = ~np.any(bandpass_weights, axis=-1)
+        delay_per_ant[invalid] = np.nan
+        kdelay.append(delay_per_ant)
+
+    return np.stack(kdelay, axis=0)
 
 
 def normalise_complex(x, weights=None, axis=0):
